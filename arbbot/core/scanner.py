@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, Sequence
 
 from .config_loader import Config
 from .balance import QuoteBalances
 from .orderbook_cache import OrderbookCache, OrderbookSnapshot
-from .path_evaluator import PathEvaluator, PathEvaluation, EvaluationDebug
+from .path_evaluator import LegResult, PathEvaluator, PathEvaluation, EvaluationDebug
 from .path_model import PathModel
 from .volatility_cache import VolatilityCache
 from arbbot.utils.logging import debug_log
@@ -73,6 +73,8 @@ class ArbitrageScanner:
         self._assets_for_sigma = tuple(path_model.assets_in_paths())
         self._debug_enabled = config.logging.debug_mode
         self._print_dry_run = config.logging.print_dry_run_actions
+        self._best_delta_final = float("-inf")
+        self._best_record: tuple[str, Sequence[str], PathEvaluation, EvaluationDebug | None] | None = None
 
     async def run(self) -> None:
         interval = self._config.scanner.scan_interval_ms / 1000.0
@@ -110,17 +112,18 @@ class ArbitrageScanner:
 
     async def _scan_once(self) -> dict | None:
         if not await self._orderbook_cache.has_data():
-            if not self._waiting_logged and self._debug_enabled:
+            if not self._waiting_logged and self._debug_enabled and self._log_all_paths:
                 logger.info("Waiting for WebSocket orderbooks before scanning...")
                 self._waiting_logged = True
             await asyncio.sleep(0)
             return None
-        if self._waiting_logged and self._debug_enabled:
+        if self._waiting_logged and self._debug_enabled and self._log_all_paths:
             logger.info("Received initial orderbooks; starting scans.")
             self._waiting_logged = False
         starting_amount = self._starting_notional()
         if starting_amount <= 0:
-            debug_log(logger, "Insufficient KRW balance for scanning; waiting for funds.")
+            if self._log_all_paths and self._debug_enabled:
+                debug_log(logger, "Insufficient KRW balance for scanning; waiting for funds.")
             return None
         evaluated_paths = 0
         opportunities = 0
@@ -130,7 +133,7 @@ class ArbitrageScanner:
             markets = {edge.market_code for edge in path.edges}
             snapshots = await self._orderbook_cache.snapshot_many(markets)
             if len(snapshots) != len(markets):
-                if self._debug_enabled:
+                if self._debug_enabled and self._log_all_paths:
                     missing = set(markets) - set(snapshots.keys())
                     debug_log(
                         logger,
@@ -149,13 +152,15 @@ class ArbitrageScanner:
                 sigma_by_asset=sigma_map,
                 debug=self._debug_enabled,
             )
-            if debug_info and self._debug_enabled:
+            if debug_info and self._debug_enabled and self._log_all_paths:
                 self._log_debug_info(debug_info)
+            if self._debug_enabled and result:
+                self._update_best_record(path.assets, result, debug_info)
             if result and self._log_profitable:
                 opportunities += 1
                 self._log_opportunity(path.assets, result, snapshots)
         duration = (asyncio.get_running_loop().time() - start) * 1000
-        if self._debug_enabled:
+        if self._debug_enabled and self._log_all_paths:
             if not self._scans_started:
                 logger.info(
                     "Scanner active: evaluated %d path-size combos (opportunities=%d, %.1fms)",
@@ -176,6 +181,7 @@ class ArbitrageScanner:
             "evaluated": evaluated_paths,
             "opportunities": opportunities,
             "duration_ms": duration,
+            **self._best_summary(),
         }
 
     def _starting_notional(self) -> float:
@@ -194,7 +200,7 @@ class ArbitrageScanner:
         evaluation: PathEvaluation,
         snapshots: Mapping[str, OrderbookSnapshot],
     ) -> None:
-        if self._debug_enabled:
+        if self._debug_enabled and self._log_all_paths:
             logger.info(
                 "DRY RUN opportunity %s assets=%s start=%.0f final=%.0f Δinst=%.4f Δvol=%.4f Δslip=%.4f Δfinal=%.4f",
                 evaluation.path_id,
@@ -248,7 +254,7 @@ class ArbitrageScanner:
                 )
 
     def _log_book_levels(self, market: str, snapshot: OrderbookSnapshot | None, depth: int = 5) -> None:
-        if not self._debug_enabled:
+        if not (self._debug_enabled and self._log_all_paths):
             return
         if not snapshot:
             logger.info("    book %s unavailable for logging", market)
@@ -259,7 +265,7 @@ class ArbitrageScanner:
         logger.info("    book %s top%d asks=%s", market, depth, top_asks)
 
     def _log_debug_info(self, debug_info: EvaluationDebug) -> None:
-        if not self._debug_enabled:
+        if not (self._debug_enabled and self._log_all_paths):
             return
         logger.debug(
             "[TRACE] %s assets=%s reason=%s start=%.2f final=%.2f Δinst=%.6f Δvol=%.6f Δslip=%.6f Δfinal=%.6f",
@@ -290,3 +296,100 @@ class ArbitrageScanner:
                 leg.effective_price,
                 [(f"{p:.8f}", f"{q:.8f}") for p, q in leg.depth_used],
             )
+
+    def _update_best_record(
+        self,
+        assets: Sequence[str],
+        evaluation: PathEvaluation,
+        debug_info: EvaluationDebug | None,
+    ) -> None:
+        if evaluation.delta_final <= self._best_delta_final:
+            return
+        previous = self._best_delta_final
+        self._best_delta_final = evaluation.delta_final
+        self._best_record = (evaluation.path_id, tuple(assets), evaluation, debug_info)
+        self._print_best_record(previous)
+
+    def _print_best_record(self, previous_best: float) -> None:
+        if not self._debug_enabled or not self._best_record:
+            return
+        path_id, assets, evaluation, debug_info = self._best_record
+        threshold = self._target_profit_threshold(assets)
+        profit_gap = threshold - evaluation.delta_final
+        logger.info(
+            "[NEW BEST] Δfinal=%.6f prev=%.6f",
+            evaluation.delta_final,
+            previous_best if previous_best != float("-inf") else 0.0,
+        )
+        logger.info("Path: %s", "->".join(assets))
+        logger.info(
+            "start=%.0f final=%.0f Δinst=%.6f Δvol=%.6f Δslip=%.6f Δfinal=%.6f profit_gap=%.6f",
+            evaluation.starting_amount,
+            evaluation.final_amount,
+            evaluation.delta_inst,
+            evaluation.delta_vol,
+            evaluation.delta_slip,
+            evaluation.delta_final,
+            profit_gap,
+        )
+        for leg in evaluation.legs:
+            vwap = self._leg_vwap(leg)
+            logger.info(
+                "  leg %s %s %.10f -> %.10f vwap=%.8f effective=%.8f",
+                leg.market_code,
+                leg.side,
+                leg.input_amount,
+                leg.output_amount,
+                vwap,
+                leg.effective_price,
+            )
+            logger.info(
+                "    depth=%s",
+                [(f"{price:.8f}", f"{size:.8f}") for price, size in leg.depth_used],
+            )
+        if self._log_all_paths and debug_info:
+            for market, book in debug_info.orderbooks.items():
+                logger.info(
+                    "    orderbook %s bids=%s asks=%s",
+                    market,
+                    [(f"{price:.8f}", f"{size:.8f}") for price, size in book.get("bids", [])],
+                    [(f"{price:.8f}", f"{size:.8f}") for price, size in book.get("asks", [])],
+                )
+
+    def _best_summary(self) -> dict:
+        if not self._best_record:
+            return {
+                "best_path_id": None,
+                "best_delta_final": None,
+                "best_assets": None,
+                "best_start": None,
+                "best_final": None,
+                "profit_gap": None,
+            }
+        path_id, assets, evaluation, _ = self._best_record
+        threshold = self._target_profit_threshold(assets)
+        profit_gap = threshold - evaluation.delta_final
+        return {
+            "best_path_id": path_id,
+            "best_delta_final": evaluation.delta_final,
+            "best_assets": list(assets),
+            "best_start": evaluation.starting_amount,
+            "best_final": evaluation.final_amount,
+            "profit_gap": profit_gap,
+        }
+
+    def _target_profit_threshold(self, assets: Sequence[str]) -> float:
+        threshold = self._config.risk_model.min_profit_margin
+        extra = 0.0
+        for asset in assets:
+            token = self._config.tokens.get(asset)
+            if not token:
+                continue
+            extra = max(extra, token.extra_edge_required)
+        return threshold + extra
+
+    @staticmethod
+    def _leg_vwap(leg: LegResult) -> float:
+        if leg.side == "buy":
+            return leg.effective_price / (1 + leg.fee_rate) if leg.fee_rate is not None else leg.effective_price
+        return leg.effective_price / (1 - leg.fee_rate) if leg.fee_rate is not None else leg.effective_price

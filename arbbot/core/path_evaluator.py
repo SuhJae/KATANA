@@ -149,18 +149,20 @@ class PathEvaluator:
             delta_final=delta_final,
             legs=legs,
         )
-        debug_info = self._build_debug(
-            path_id,
-            assets,
-            starting_notional,
-            current_amount,
-            legs,
-            reason or "evaluated",
-            delta_inst,
-            delta_vol,
-            total_slippage,
-            orderbook_views,
-        )
+        debug_info = None
+        if debug:
+            debug_info = self._build_debug(
+                path_id,
+                assets,
+                starting_notional,
+                current_amount,
+                legs,
+                reason or "evaluated",
+                delta_inst,
+                delta_vol,
+                total_slippage,
+                orderbook_views,
+            )
         if delta_final <= min_profit:
             return (None, debug_info) if debug else (None, None)
         return evaluation, (debug_info if debug else None)
