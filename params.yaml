@@ -1,0 +1,175 @@
+############################################################
+# BOT CONFIGURATION FILE (HIGHLY COMMENTED FOR AI USAGE)
+# All formulas & logic here directly correspond to the model.
+############################################################
+
+bot_mode:
+  dry_run: true  # Always print "dry run" instead of sending trades.
+
+############################################################
+# MARKETS & TOKENS
+############################################################
+whitelisted_tokens:
+  # Tokens allowed for arbitrage. Bot will ignore all others.
+  # Only add assets that:
+  #   (1) have stable liquidity,
+  #   (2) rarely get delisted,
+  #   (3) do not jump wildly intraday.
+  # Avoid meme, low-liquidity markets.
+  - "BTC"
+  - "ETH"
+  - "XRP"
+  - "SOL"
+
+markets:
+  # Market pairs to consider for triangular or 2-leg cycles.
+  # Format: BASE-QUOTE (same style as Bithumb)
+  # Examples:
+  #   KRW-BTC  (KRW → BTC)
+  #   BTC-USDT
+  #   USDT-KRW
+  primary:
+    - "KRW-BTC"
+    - "BTC-USDT"
+    - "USDT-KRW"
+    - "KRW-SOL"
+    - "SOL-USDT"
+
+############################################################
+# CURRENCY BALANCING MODEL (KRW ↔ USDT)
+############################################################
+currency_balance:
+  krw_target_weight: 0.55
+  usdt_target_weight: 0.45
+
+  # Soft band (no rebalance)
+  soft_deviation: 0.02   # |w_current - w_target| < 2% → do nothing
+
+  # Hard band (rebalance)
+  hard_deviation: 0.05   # >5% deviation → rebalance
+
+  # Max fraction of the portfolio to rebalance in one action.
+  # Rationale:
+  #   Rebalancing is a trade and introduces fee cost.
+  #   Keeping 5% as cap prevents unnecessary churn.
+  max_rebalance_fraction: 0.05
+
+  # FX spread tolerance (KRW/USDT):
+  # Only rebalance when market spread < this fraction.
+  # Fee roundtrip ~ 0.08% → need spread <= 0.09%
+  fx_spread_threshold: 0.0009  # 0.09%
+
+############################################################
+# TRADE OPPORTUNITY MODEL
+############################################################
+
+# --- FEES -------------------------------------------------
+fees:
+  taker_fee: 0.0004   # 0.04%
+  maker_fee: 0.0004   # same in Bithumb unless coupon changes
+
+# --- VOLATILITY MODEL -------------------------------------
+volatility:
+  # Rolling window (in seconds) for volatility estimation.
+  # volatility ≈ std(log_returns) * sqrt(1/dt)
+  rolling_window_seconds: 60
+
+  # Risk multiplier:
+  # Δ_vol,sell = k * σ_sell
+  #
+  # σ_sell = σ_1s * sqrt(T_sell)
+  #
+  # T_sell = order turnaround time (estimated dynamically)
+  risk_multiplier: 2.0
+
+# --- SLIPPAGE MODEL ---------------------------------------
+slippage:
+  # For thin books:
+  # Δ_slip(Q) = c * (Q / V_topN)
+  # where V_topN = total volume in top 5 bids
+  #
+  # c = 0.001 means worst-case 0.1% slippage when Q = V_topN.
+  top_levels: 5
+  slippage_coefficient: 0.001
+
+# --- PROFIT THRESHOLDS -------------------------------------
+profit_targets:
+  # Minimum acceptable net profit AFTER accounting for:
+  # - fees
+  # - slippage
+  # - volatility cushion
+  # Example: 0.0003 = 0.03%
+  min_profit_margin: 0.0003
+
+############################################################
+# ORDER TURNAROUND MODEL
+############################################################
+
+latency_model:
+  # The bot will measure real order turnaround using micro-orders.
+  # Use rolling window median or average.
+  rolling_samples: 30
+
+  # Latency spike threshold:
+  # If turnaround > median + (k * std), halt new trades.
+  spike_std_multiplier: 3.0
+
+############################################################
+# TRADE SIZE MODEL
+############################################################
+trade_sizing:
+  # Q_min is the smallest atomic trade size.
+  # Should be >= exchange minimum AND measurable in the book.
+  Q_min_KRW: 10000      # ~ $7
+  Q_min_USDT: 10        # $10
+
+  # Maximum % of equity to use for one arbitrage cycle.
+  max_fraction_of_equity: 0.02   # 2%
+
+  # Scaling factor for size increments: Q, 2Q, 4Q, etc.
+  size_scaling: 2
+
+############################################################
+# EXECUTION LOGIC
+############################################################
+execution:
+  # When verifying price between legs, use this timeout (seconds)
+  inter_leg_timeout_seconds: 1.0
+
+  # Abort if partial fill below this:
+  partial_fill_threshold: 0.10   # Must fill at least 10% or abort trade.
+
+  # If second leg loses the edge before sending order:
+  # Options:
+  #   - "abandon" → hold exposure briefly (less safe)
+  #   - "panic_sell" → force sell at market
+  fail_strategy: "panic_sell"
+
+  # Global max concurrent arbitrage cycles:
+  max_concurrent_positions: 1
+
+############################################################
+# FAILSAFES
+############################################################
+failsafes:
+  # If orderbook/balance/API glitch detected
+  stop_on_inconsistent_balance: true
+
+  # Max allowed daily drawdown
+  max_daily_loss_fraction: 0.01   # 1% drawdown triggers shutdown
+
+  # API health threshold
+  max_api_error_rate: 0.05   # >5% errors → safemode
+
+  # Rate limit safety:
+  pause_after_rate_limit_seconds: 10
+
+############################################################
+# LOGGING
+############################################################
+logging:
+  log_trades: true
+  log_latency: true
+  log_volatility: true
+  log_balance: true
+  print_dry_run_actions: true
