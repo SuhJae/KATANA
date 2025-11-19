@@ -1,175 +1,308 @@
 ############################################################
-# BOT CONFIGURATION FILE (HIGHLY COMMENTED FOR AI USAGE)
-# All formulas & logic here directly correspond to the model.
+# ARB BOT CONFIG - OVERHAULED
+# - KRW-anchored paths
+# - Multi-leg (2-4)
+# - Min order safety (2x exchange minimum)
 ############################################################
 
 bot_mode:
-  dry_run: true  # Always print "dry run" instead of sending trades.
+  dry_run: true   # For now: only compute and print opportunities.
 
 ############################################################
-# MARKETS & TOKENS
+# QUOTE CURRENCY MINIMUMS & SAFETY MULTIPLIER
 ############################################################
-whitelisted_tokens:
-  # Tokens allowed for arbitrage. Bot will ignore all others.
-  # Only add assets that:
-  #   (1) have stable liquidity,
-  #   (2) rarely get delisted,
-  #   (3) do not jump wildly intraday.
-  # Avoid meme, low-liquidity markets.
-  - "BTC"
-  - "ETH"
-  - "XRP"
-  - "SOL"
+min_order:
+  # Exchange minimum notional per quote currency
+  # If quote == KRW → min 5000 KRW
+  # If quote == USDT → min 5 USDT
+  # If quote == BTC → min 0.0002 BTC
+  quote_min_notional:
+    KRW: 5000
+    USDT: 5.0
+    BTC: 0.0002
 
-markets:
-  # Market pairs to consider for triangular or 2-leg cycles.
-  # Format: BASE-QUOTE (same style as Bithumb)
-  # Examples:
-  #   KRW-BTC  (KRW → BTC)
-  #   BTC-USDT
-  #   USDT-KRW
-  primary:
-    - "KRW-BTC"
-    - "BTC-USDT"
-    - "USDT-KRW"
-    - "KRW-SOL"
-    - "SOL-USDT"
+  # Safety factor λ_min:
+  # For any leg, notional_in_quote >= λ_min * quote_min_notional[quote]
+  # You requested 200% of min → λ_min = 2.0
+  min_notional_multiplier: 2.0
 
 ############################################################
-# CURRENCY BALANCING MODEL (KRW ↔ USDT)
+# ASSET UNIVERSE & RISK TIERS
 ############################################################
-currency_balance:
-  krw_target_weight: 0.55
-  usdt_target_weight: 0.45
+assets:
+  # Base / bridge currencies
+  KRW:
+    role: "base_fiat"
+    enabled: true
 
-  # Soft band (no rebalance)
-  soft_deviation: 0.02   # |w_current - w_target| < 2% → do nothing
+  BTC:
+    role: "bridge_major"
+    enabled: true
 
-  # Hard band (rebalance)
-  hard_deviation: 0.05   # >5% deviation → rebalance
-
-  # Max fraction of the portfolio to rebalance in one action.
-  # Rationale:
-  #   Rebalancing is a trade and introduces fee cost.
-  #   Keeping 5% as cap prevents unnecessary churn.
-  max_rebalance_fraction: 0.05
-
-  # FX spread tolerance (KRW/USDT):
-  # Only rebalance when market spread < this fraction.
-  # Fee roundtrip ~ 0.08% → need spread <= 0.09%
-  fx_spread_threshold: 0.0009  # 0.09%
+  USDT:
+    role: "bridge_stable"
+    enabled: true   # Can toggle off if you want pure KRW-BTC world later.
 
 ############################################################
-# TRADE OPPORTUNITY MODEL
+# TOKENS (COINS) - TIERS & RISK FLAGS
 ############################################################
+tokens:
+  ##########################################################
+  # Tier 1: High-liquidity majors (best legs, lowest extra risk)
+  ##########################################################
+  BTC:
+    tier: 1
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 1         # used to scale σ estimates
+    risk_level: "core_major"
+    max_position_fraction: 0.00   # up to 0% of equity allowed (internally)
 
-# --- FEES -------------------------------------------------
-fees:
-  taker_fee: 0.0004   # 0.04%
-  maker_fee: 0.0004   # same in Bithumb unless coupon changes
+  ETH:
+    tier: 1
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 1
+    risk_level: "major"
 
-# --- VOLATILITY MODEL -------------------------------------
-volatility:
-  # Rolling window (in seconds) for volatility estimation.
-  # volatility ≈ std(log_returns) * sqrt(1/dt)
-  rolling_window_seconds: 60
+  SOL:
+    tier: 1
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 2         # slightly higher vol than BTC/ETH
+    risk_level: "major"
 
-  # Risk multiplier:
-  # Δ_vol,sell = k * σ_sell
+  XRP:
+    tier: 1
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 2
+    risk_level: "major_alt"
+
+  DOGE:
+    tier: 1
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 3
+    risk_level: "high_beta_major"    # more meme-like; treat as riskier
+
+  TRX:
+    tier: 1
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 2
+    risk_level: "major_alt"
+
+  ##########################################################
+  # Tier 2: Liquid Mid-caps (good but apply extra penalties)
+  ##########################################################
+  SUI:
+    tier: 2
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 3
+    risk_level: "mid_cap"
+    comments: "Reasonably liquid but more volatile; require slightly higher edges."
+
+  WLD:
+    tier: 2
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 3
+    risk_level: "mid_cap"
+    comments: "Worldcoin; mid-cap with non-trivial risk. Avoid giant positions."
+
+  USDC:
+    tier: 2
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 1
+    risk_level: "stablecoin_like"
+    comments: "Treat as near-stable vs USDT/KRW but still subject to FX/slippage."
+
+  BNB:
+    tier: 2
+    enabled: true
+    allowed_as_bridge: true
+    allowed_as_terminal_asset: true
+    volatility_tier: 2
+    risk_level: "mid_cap_major"
+
+  ##########################################################
+  # Tier 3: Risky / Thin-liquidity coins (use with strong filters)
+  # These coins exist on BTC/USDT/KRW but have:
+  # - Thin books
+  # - Larger spreads
+  # - Higher partial-fill and slippage risk
   #
-  # σ_sell = σ_1s * sqrt(T_sell)
-  #
-  # T_sell = order turnaround time (estimated dynamically)
-  risk_multiplier: 2.0
+  # Default:
+  #   - allowed_as_bridge: false  (don't chain through them)
+  #   - allowed_as_terminal_asset: true but only with big required edge.
+  ##########################################################
+  WITCH:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 4
+    risk_level: "high"
+    extra_edge_required: 0.005   # require +0.5% extra Δ_final to touch it
+    comments: "Very low liquidity; only consider KRW <-> WITCH cycles with small size."
 
-# --- SLIPPAGE MODEL ---------------------------------------
-slippage:
-  # For thin books:
-  # Δ_slip(Q) = c * (Q / V_topN)
-  # where V_topN = total volume in top 5 bids
-  #
-  # c = 0.001 means worst-case 0.1% slippage when Q = V_topN.
-  top_levels: 5
-  slippage_coefficient: 0.001
+  DICE:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 4
+    risk_level: "high"
+    extra_edge_required: 0.005
+    comments: "Tiny KRW & BTC books; easy to get stuck or slip."
 
-# --- PROFIT THRESHOLDS -------------------------------------
-profit_targets:
-  # Minimum acceptable net profit AFTER accounting for:
-  # - fees
-  # - slippage
-  # - volatility cushion
-  # Example: 0.0003 = 0.03%
-  min_profit_margin: 0.0003
+  TALK:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 4
+    risk_level: "high"
+    extra_edge_required: 0.005
+
+  KAIA:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 3
+    risk_level: "medium_high"
+
+  ENS:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 3
+    risk_level: "medium_high"
+
+  HVH:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 4
+    risk_level: "high"
+
+  CSPR:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 4
+    risk_level: "high"
+
+  AHT:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 4
+    risk_level: "high"
+
+  PEPE:
+    tier: 3
+    enabled: true
+    allowed_as_bridge: false
+    allowed_as_terminal_asset: true
+    volatility_tier: 5
+    risk_level: "meme_extreme"
+    extra_edge_required: 0.01    # require +1% extra Δ_final
+    comments: "Ultra-high beta and often pumpy; only touch on gigantic mispricings."
 
 ############################################################
-# ORDER TURNAROUND MODEL
+# PATH GENERATION & SELECTION
 ############################################################
+paths:
+  # Paths are KRW-anchored cycles:
+  #   KRW -> ... -> KRW
+  # path_length = number of edges (trades).
+  min_length: 2
+  max_length: 4
 
+  # Prohibit revisiting same non-KRW node in a path (avoid loops):
+  allow_revisit_nodes: false
+
+  # If a longer path exists (e.g., 3 legs) and a shorter path (2 legs),
+  # only choose the longer one if risk-adjusted edge improves by at least:
+  extra_leg_min_edge_improvement: 0.0002  # 0.02% additional Δ_final
+
+############################################################
+# RISK MODEL (PATH-LEVEL)
+############################################################
+risk_model:
+  # Volatility estimation:
+  volatility_window_seconds: 60    # rolling window for σ_estimate
+  volatility_sampling_interval_seconds: 1
+
+  # Path-level volatility:
+  # σ_path = sqrt( Σ_j σ(asset_j)^2 * Δt_j )
+  vol_risk_multiplier: 2.0         # k_vol in Δ_vol,path = k * σ_path
+
+  # Slippage model:
+  # Δ_slip = c_slip * (Q / V_topN) on final KRW leg
+  slippage_top_levels: 5
+  slippage_coefficient: 0.001      # 0.1%
+
+  # Minimum profit margin after risk/slippage:
+  min_profit_margin: 0.0003        # 0.03%
+
+############################################################
+# LATENCY / TURNAROUND MODEL
+############################################################
 latency_model:
-  # The bot will measure real order turnaround using micro-orders.
-  # Use rolling window median or average.
-  rolling_samples: 30
+  rolling_samples: 30              # keep last N latency samples per edge type
+  spike_std_multiplier: 3.0        # if current > median + 3σ → pause new trades
 
-  # Latency spike threshold:
-  # If turnaround > median + (k * std), halt new trades.
-  spike_std_multiplier: 3.0
+  # Default assumed Δt per segment (seconds) if you don't have enough data yet:
+  default_leg_time_seconds: 0.2
 
 ############################################################
-# TRADE SIZE MODEL
+# TRADE SIZING (BASED ON ACCOUNT BALANCE & MIN ORDER RULES)
 ############################################################
 trade_sizing:
-  # Q_min is the smallest atomic trade size.
-  # Should be >= exchange minimum AND measurable in the book.
-  Q_min_KRW: 10000      # ~ $7
-  Q_min_USDT: 10        # $10
+  # Fractions of equity (in KRW terms) for candidate starting sizes V0:
+  starting_size_fractions: [0.50, 0.70, 0.90]
 
-  # Maximum % of equity to use for one arbitrage cycle.
-  max_fraction_of_equity: 0.02   # 2%
-
-  # Scaling factor for size increments: Q, 2Q, 4Q, etc.
-  size_scaling: 2
+  # Maximum single-path exposure:
+  max_fraction_of_equity_per_path: 0.90
 
 ############################################################
-# EXECUTION LOGIC
+# EXECUTION & FAILSAFES (LOGIC STILL DRY RUN)
 ############################################################
 execution:
-  # When verifying price between legs, use this timeout (seconds)
   inter_leg_timeout_seconds: 1.0
+  max_concurrent_paths: 1
+  fail_strategy: "panic_sell"   # when in real mode
 
-  # Abort if partial fill below this:
-  partial_fill_threshold: 0.10   # Must fill at least 10% or abort trade.
-
-  # If second leg loses the edge before sending order:
-  # Options:
-  #   - "abandon" → hold exposure briefly (less safe)
-  #   - "panic_sell" → force sell at market
-  fail_strategy: "panic_sell"
-
-  # Global max concurrent arbitrage cycles:
-  max_concurrent_positions: 1
-
-############################################################
-# FAILSAFES
-############################################################
 failsafes:
-  # If orderbook/balance/API glitch detected
   stop_on_inconsistent_balance: true
-
-  # Max allowed daily drawdown
-  max_daily_loss_fraction: 0.01   # 1% drawdown triggers shutdown
-
-  # API health threshold
-  max_api_error_rate: 0.05   # >5% errors → safemode
-
-  # Rate limit safety:
+  max_daily_loss_fraction: 0.03
+  max_api_error_rate: 0.05
   pause_after_rate_limit_seconds: 10
 
-############################################################
-# LOGGING
-############################################################
 logging:
   log_trades: true
-  log_latency: true
-  log_volatility: true
-  log_balance: true
-  print_dry_run_actions: true
+  log_paths: false         # full TRACE dumps (only honored when debug_mode=true)
+  log_risk_calcs: true
+  print_dry_run_actions: true  # keep execution steps visible even in production
+  log_profitable_trades: true  # enables concise production summaries
+  heartbeat_enabled: true
+  debug_mode: true        # set true for full TRACE/DEBUG verbosity

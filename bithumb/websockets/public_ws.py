@@ -107,6 +107,9 @@ class BithumbWSClient:
         return Ticker(
             market=data.get("code", ""),
             trade_price=float(data.get("trade_price", 0)),
+            opening_price=float(data.get("opening_price", data.get("prev_closing_price", 0))),
+            high_price=float(data.get("high_price", data.get("max_price", 0))),
+            low_price=float(data.get("low_price", data.get("min_price", 0))),
             change=data.get("change", ""),
             change_price=float(data.get("change_price", 0)),
             change_rate=float(data.get("change_rate", 0)),
